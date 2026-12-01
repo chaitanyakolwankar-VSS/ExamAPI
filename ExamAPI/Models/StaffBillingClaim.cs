@@ -51,6 +51,28 @@ namespace ExamAPI.Models
         [MaxLength(30)]
         public string RoleType { get; set; } = "supervisor";
 
+        /// <summary>"NEP" or "Non-NEP".</summary>
+        [MaxLength(20)]
+        public string CurriculumType { get; set; } = "Non-NEP";
+
+        /// <summary>"UG", "PG", "PET", or "PhD".</summary>
+        [MaxLength(20)]
+        public string ProgramLevel { get; set; } = "UG";
+
+        /// <summary>"3h", "2.5h", "2h", or "1h".</summary>
+        [MaxLength(10)]
+        public string ExamHours { get; set; } = "3h";
+
+        /// <summary>"upTo2" or "over2" (used for NEP credit tiers).</summary>
+        [MaxLength(20)]
+        public string CreditTier { get; set; } = "over2";
+
+        /// <summary>JSON array of checked role keys assigned to this staff member.</summary>
+        public string? AssignedRolesJson { get; set; }
+
+        /// <summary>JSON object storing counts/days/rates for additional PDF roles (Chief Conductor, Paper Setting, Lab Asst, Peon, etc.).</summary>
+        public string? AdditionalDutiesJson { get; set; }
+
         public bool IsExternal { get; set; } = false;
 
         [MaxLength(200)]

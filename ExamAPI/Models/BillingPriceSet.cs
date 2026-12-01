@@ -69,5 +69,10 @@ namespace ExamAPI.Models
 
         [Column(TypeName = "decimal(10,2)")]
         public decimal CapAllowanceRate { get; set; } = 175m;
+
+        /// <summary>
+        /// Structured JSON matrix for University of Mumbai Circular No. 56788 (NEP/Non-NEP, Hours, Roles, Pharmacy, Lab Support).
+        /// </summary>
+        public string? RulesJson { get; set; }
     }
 }

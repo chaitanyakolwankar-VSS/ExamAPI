@@ -96,23 +96,24 @@ namespace ExamAPI.Services.Billing
             {
                 var def = new BillingPriceSet
                 {
-                    Name = "Standard University Rates",
-                    Description = "Standard rates for Undergraduate Theory, Practical & Moderation work.",
+                    Name = "University of Mumbai 2026 (Circular 56788)",
+                    Description = "Official Circular No. 56788 (2025-26) rates for NEP & Non-NEP Theory, Supervision, Pharmacy Practicals & Lab Support.",
                     IsDefault = true,
                     ShowPricingToStaff = true,
-                    SeniorSupRate = 250m,
-                    JuniorSupRate = 150m,
+                    SeniorSupRate = 165m,
+                    JuniorSupRate = 115m,
                     TheoryAssessmentRate = 16m,
                     ModerationRate = 20m,
                     TwRate = 6m,
-                    PracticalRate = 10m,
-                    OralRate = 10m,
-                    ProjectOralRate = 25m,
+                    PracticalRate = 11m,
+                    OralRate = 11m,
+                    ProjectOralRate = 50m,
                     MeRate = 100m,
-                    OwpRate = 10m,
+                    OwpRate = 11m,
                     TtRate = 4m,
-                    TravelAllowanceRate = 200m,
+                    TravelAllowanceRate = 220m,
                     CapAllowanceRate = 175m,
+                    RulesJson = PdfPriceSetRules.DefaultRulesJson,
                 };
 
                 var pg = new BillingPriceSet
@@ -234,6 +235,7 @@ namespace ExamAPI.Services.Billing
                 existing.TtRate = priceSet.TtRate;
                 existing.TravelAllowanceRate = priceSet.TravelAllowanceRate;
                 existing.CapAllowanceRate = priceSet.CapAllowanceRate;
+                existing.RulesJson = priceSet.RulesJson;
                 existing.UpdatedAt = DateTime.UtcNow;
             }
             else
@@ -400,6 +402,16 @@ namespace ExamAPI.Services.Billing
             claim.BankName = claimUpdate.BankName;
             claim.IfscCode = claimUpdate.IfscCode;
             claim.Remarks = claimUpdate.Remarks;
+            if (!string.IsNullOrWhiteSpace(claimUpdate.CurriculumType)) claim.CurriculumType = claimUpdate.CurriculumType;
+            if (!string.IsNullOrWhiteSpace(claimUpdate.ProgramLevel)) claim.ProgramLevel = claimUpdate.ProgramLevel;
+            if (!string.IsNullOrWhiteSpace(claimUpdate.ExamHours)) claim.ExamHours = claimUpdate.ExamHours;
+            if (!string.IsNullOrWhiteSpace(claimUpdate.CreditTier)) claim.CreditTier = claimUpdate.CreditTier;
+            if (claimUpdate.AssignedRolesJson != null) claim.AssignedRolesJson = claimUpdate.AssignedRolesJson;
+            if (claimUpdate.AdditionalDutiesJson != null) claim.AdditionalDutiesJson = claimUpdate.AdditionalDutiesJson;
+
+            // Resolve supervision rates from PriceSet RulesJson (based on ExamHours & CurriculumType)
+            claim.SeniorSupRate = PdfPriceSetRules.ResolveConductRate(rates, "senior_supervisor", claim.ExamHours, rates.SeniorSupRate, claim.CurriculumType);
+            claim.JuniorSupRate = PdfPriceSetRules.ResolveConductRate(rates, "junior_supervisor", claim.ExamHours, rates.JuniorSupRate, claim.CurriculumType);
 
             if (!string.IsNullOrWhiteSpace(claimUpdate.PaperSubject))
             {
@@ -433,6 +445,13 @@ namespace ExamAPI.Services.Billing
             decimal itemsTotal = 0m;
             foreach (var item in items)
             {
+                var resolvedItemHours = !string.IsNullOrWhiteSpace(item.ExamHours) ? item.ExamHours : claim.ExamHours;
+                var resolvedCredit = !string.IsNullOrWhiteSpace(item.CreditTier) ? item.CreditTier : claim.CreditTier;
+                var resolvedTheoryRate = PdfPriceSetRules.ResolveTheoryRate(
+                    rates, claim.CurriculumType, claim.ProgramLevel, resolvedItemHours, resolvedCredit, item.MarksTier, moderatorRates, claim.IsExternal);
+                var resolvedPracticalRate = string.Equals(claim.ProgramLevel, "PG", StringComparison.OrdinalIgnoreCase)
+                    ? PdfPriceSetRules.ResolveLabOrRoleRate(rates, "practical_pg", claim.CurriculumType, claim.ProgramLevel, resolvedItemHours, resolvedCredit, claim.IsExternal)
+                    : rates.PracticalRate;
                 var newItem = new StaffBillItem
                 {
                     Id = Guid.NewGuid(),
@@ -440,20 +459,23 @@ namespace ExamAPI.Services.Billing
                     CollegeId = claim.CollegeId,
                     SubjectName = !string.IsNullOrWhiteSpace(item.SubjectName) ? item.SubjectName : (item.Subject ?? string.Empty),
                     Semester = !string.IsNullOrWhiteSpace(item.Semester) ? item.Semester : "Sem-3",
+                    ExamHours = resolvedItemHours,
+                    MarksTier = item.MarksTier,
+                    CreditTier = resolvedCredit,
                     TheoryCount = item.TheoryCount,
-                    TheoryRate = moderatorRates ? rates.ModerationRate : rates.TheoryAssessmentRate,
+                    TheoryRate = resolvedTheoryRate,
                     TwCount = item.TwCount,
                     TwRate = rates.TwRate,
                     PracticalCount = item.PracticalCount,
-                    PracticalRate = rates.PracticalRate,
+                    PracticalRate = resolvedPracticalRate,
                     OralCount = item.OralCount,
-                    OralRate = rates.OralRate,
+                    OralRate = resolvedPracticalRate,
                     ProjectOralCount = item.ProjectOralCount,
                     ProjectOralRate = rates.ProjectOralRate,
                     MeCount = item.MeCount,
                     MeRate = rates.MeRate,
                     OwpCount = item.OwpCount,
-                    OwpRate = rates.OwpRate,
+                    OwpRate = resolvedPracticalRate,
                     TtCount = item.TtCount,
                     TtRate = rates.TtRate,
                 };
@@ -475,8 +497,10 @@ namespace ExamAPI.Services.Billing
             decimal jrTotal = claim.AttendedJuniorSupDays * claim.JuniorSupRate;
             decimal travTotal = claim.IsExternal ? (claim.TravelDays * claim.TravelRate) : 0m;
             decimal capTotal = claim.CapDays * claim.CapRate;
+            decimal additionalDutiesTotal = PdfPriceSetRules.ComputeAdditionalDutiesTotal(
+                rates, claim.AdditionalDutiesJson, claim.CurriculumType, claim.ProgramLevel, claim.ExamHours, claim.CreditTier, claim.IsExternal);
 
-            claim.GrandTotal = srTotal + jrTotal + travTotal + capTotal + itemsTotal + claim.OtherAmount;
+            claim.GrandTotal = srTotal + jrTotal + travTotal + capTotal + itemsTotal + additionalDutiesTotal + claim.OtherAmount;
 
             await _context.SaveChangesAsync();
             await PopulatePriceSetInfoAsync(new[] { claim });
@@ -571,6 +595,12 @@ namespace ExamAPI.Services.Billing
                         Email = incoming.Email ?? string.Empty,
                         Phone = incoming.Phone,
                         RoleType = incoming.RoleType ?? "supervisor",
+                        CurriculumType = string.IsNullOrWhiteSpace(incoming.CurriculumType) ? "Non-NEP" : incoming.CurriculumType,
+                        ProgramLevel = string.IsNullOrWhiteSpace(incoming.ProgramLevel) ? "UG" : incoming.ProgramLevel,
+                        ExamHours = string.IsNullOrWhiteSpace(incoming.ExamHours) ? "3h" : incoming.ExamHours,
+                        CreditTier = string.IsNullOrWhiteSpace(incoming.CreditTier) ? "over2" : incoming.CreditTier,
+                        AssignedRolesJson = incoming.AssignedRolesJson,
+                        AdditionalDutiesJson = incoming.AdditionalDutiesJson,
                         IsExternal = incoming.IsExternal,
                         VisitingCollegeName = incoming.VisitingCollegeName,
                         City = incoming.City,
@@ -632,6 +662,12 @@ namespace ExamAPI.Services.Billing
                     if (!string.IsNullOrWhiteSpace(incoming.Email)) claim.Email = incoming.Email;
                     if (!string.IsNullOrWhiteSpace(incoming.Phone)) claim.Phone = incoming.Phone;
                     if (!string.IsNullOrWhiteSpace(incoming.RoleType)) claim.RoleType = incoming.RoleType;
+                    if (!string.IsNullOrWhiteSpace(incoming.CurriculumType)) claim.CurriculumType = incoming.CurriculumType;
+                    if (!string.IsNullOrWhiteSpace(incoming.ProgramLevel)) claim.ProgramLevel = incoming.ProgramLevel;
+                    if (!string.IsNullOrWhiteSpace(incoming.ExamHours)) claim.ExamHours = incoming.ExamHours;
+                    if (!string.IsNullOrWhiteSpace(incoming.CreditTier)) claim.CreditTier = incoming.CreditTier;
+                    if (incoming.AssignedRolesJson != null) claim.AssignedRolesJson = incoming.AssignedRolesJson;
+                    if (incoming.AdditionalDutiesJson != null) claim.AdditionalDutiesJson = incoming.AdditionalDutiesJson;
                     claim.IsExternal = incoming.IsExternal;
                     if (!string.IsNullOrWhiteSpace(incoming.VisitingCollegeName)) claim.VisitingCollegeName = incoming.VisitingCollegeName;
                     if (!string.IsNullOrWhiteSpace(incoming.City)) claim.City = incoming.City;
@@ -725,7 +761,8 @@ namespace ExamAPI.Services.Billing
                             CreatedAt = DateTime.UtcNow,
                         };
                         sub += itemSubtotal;
-                        claim.PaperItems.Add(newItem);
+                        _context.StaffBillItems.Add(newItem);
+                        if (!claim.PaperItems.Contains(newItem)) claim.PaperItems.Add(newItem);
                     }
                 }
 
@@ -734,8 +771,11 @@ namespace ExamAPI.Services.Billing
                 decimal travTot = claim.IsExternal ? (claim.TravelDays * (claim.TravelRate > 0 ? claim.TravelRate : 200m)) : 0m;
                 decimal capTot = claim.CapDays * (claim.CapRate > 0 ? claim.CapRate : 175m);
                 decimal itemsTot = claim.PaperItems.Sum(p => p.ItemSubtotal);
+                var rowRateSet = await ClaimPriceSetAsync(claim) ?? new BillingPriceSet();
+                decimal addDutiesTot = PdfPriceSetRules.ComputeAdditionalDutiesTotal(
+                    rowRateSet, claim.AdditionalDutiesJson, claim.CurriculumType, claim.ProgramLevel, claim.ExamHours, claim.CreditTier, claim.IsExternal);
 
-                claim.GrandTotal = srTot + jrTot + travTot + capTot + itemsTot + claim.OtherAmount;
+                claim.GrandTotal = srTot + jrTot + travTot + capTot + itemsTot + addDutiesTot + claim.OtherAmount;
                 savedList.Add(claim);
             }
 
@@ -800,6 +840,12 @@ namespace ExamAPI.Services.Billing
                     Email = claimUpdate.Email ?? string.Empty,
                     Phone = claimUpdate.Phone,
                     RoleType = claimUpdate.RoleType ?? "supervisor",
+                    CurriculumType = string.IsNullOrWhiteSpace(claimUpdate.CurriculumType) ? "Non-NEP" : claimUpdate.CurriculumType,
+                    ProgramLevel = string.IsNullOrWhiteSpace(claimUpdate.ProgramLevel) ? "UG" : claimUpdate.ProgramLevel,
+                    ExamHours = string.IsNullOrWhiteSpace(claimUpdate.ExamHours) ? "3h" : claimUpdate.ExamHours,
+                    CreditTier = string.IsNullOrWhiteSpace(claimUpdate.CreditTier) ? "over2" : claimUpdate.CreditTier,
+                    AssignedRolesJson = claimUpdate.AssignedRolesJson,
+                    AdditionalDutiesJson = claimUpdate.AdditionalDutiesJson,
                     IsExternal = claimUpdate.IsExternal,
                     VisitingCollegeName = claimUpdate.VisitingCollegeName,
                     City = claimUpdate.City,
@@ -833,6 +879,12 @@ namespace ExamAPI.Services.Billing
             // Update claim fields
             if (!string.IsNullOrWhiteSpace(claimUpdate.StaffName)) claim.StaffName = claimUpdate.StaffName;
             if (!string.IsNullOrWhiteSpace(claimUpdate.RoleType)) claim.RoleType = claimUpdate.RoleType;
+            if (!string.IsNullOrWhiteSpace(claimUpdate.CurriculumType)) claim.CurriculumType = claimUpdate.CurriculumType;
+            if (!string.IsNullOrWhiteSpace(claimUpdate.ProgramLevel)) claim.ProgramLevel = claimUpdate.ProgramLevel;
+            if (!string.IsNullOrWhiteSpace(claimUpdate.ExamHours)) claim.ExamHours = claimUpdate.ExamHours;
+            if (!string.IsNullOrWhiteSpace(claimUpdate.CreditTier)) claim.CreditTier = claimUpdate.CreditTier;
+            if (claimUpdate.AssignedRolesJson != null) claim.AssignedRolesJson = claimUpdate.AssignedRolesJson;
+            if (claimUpdate.AdditionalDutiesJson != null) claim.AdditionalDutiesJson = claimUpdate.AdditionalDutiesJson;
             claim.IsExternal = claimUpdate.IsExternal;
             if (!string.IsNullOrWhiteSpace(claimUpdate.VisitingCollegeName)) claim.VisitingCollegeName = claimUpdate.VisitingCollegeName;
             if (!string.IsNullOrWhiteSpace(claimUpdate.City)) claim.City = claimUpdate.City;
@@ -923,8 +975,11 @@ namespace ExamAPI.Services.Billing
             decimal jrTotal = claim.AttendedJuniorSupDays * claim.JuniorSupRate;
             decimal travTotal = claim.IsExternal ? (claim.TravelDays * claim.TravelRate) : 0m;
             decimal capTotal = claim.CapDays * claim.CapRate;
+            var adminRateSet = await ClaimPriceSetAsync(claim) ?? new BillingPriceSet();
+            decimal additionalDutiesTotal = PdfPriceSetRules.ComputeAdditionalDutiesTotal(
+                adminRateSet, claim.AdditionalDutiesJson, claim.CurriculumType, claim.ProgramLevel, claim.ExamHours, claim.CreditTier, claim.IsExternal);
 
-            claim.GrandTotal = srTotal + jrTotal + travTotal + capTotal + itemsTotal + claim.OtherAmount;
+            claim.GrandTotal = srTotal + jrTotal + travTotal + capTotal + itemsTotal + additionalDutiesTotal + claim.OtherAmount;
 
             await _context.SaveChangesAsync();
             await PopulatePriceSetInfoAsync(new[] { claim });
@@ -1009,7 +1064,10 @@ namespace ExamAPI.Services.Billing
             decimal travTot = claim.IsExternal ? (claim.TravelDays * (claim.TravelRate > 0 ? claim.TravelRate : 200m)) : 0m;
             decimal capTot = claim.CapDays * (claim.CapRate > 0 ? claim.CapRate : 175m);
             decimal itemsTot = claim.PaperItems != null ? claim.PaperItems.Sum(p => p.ItemSubtotal) : 0m;
-            claim.GrandTotal = srTot + jrTot + travTot + capTot + itemsTot + claim.OtherAmount;
+            var approveRateSet = await ClaimPriceSetAsync(claim) ?? new BillingPriceSet();
+            decimal approveAddDutiesTot = PdfPriceSetRules.ComputeAdditionalDutiesTotal(
+                approveRateSet, claim.AdditionalDutiesJson, claim.CurriculumType, claim.ProgramLevel, claim.ExamHours, claim.CreditTier, claim.IsExternal);
+            claim.GrandTotal = srTot + jrTot + travTot + capTot + itemsTot + approveAddDutiesTot + claim.OtherAmount;
 
             await _context.SaveChangesAsync();
 

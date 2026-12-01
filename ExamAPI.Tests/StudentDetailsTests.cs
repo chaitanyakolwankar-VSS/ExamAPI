@@ -225,6 +225,11 @@ public sealed class StudentDetailsTests : IDisposable
             Sent.Add((toEmail, body));
             return Task.CompletedTask;
         }
+        public Task SendEmailAsync(string toEmail, string subject, string body, Guid? collegeId = null)
+        {
+            Sent.Add((toEmail, body));
+            return Task.CompletedTask;
+        }
     }
 
     [Fact]
