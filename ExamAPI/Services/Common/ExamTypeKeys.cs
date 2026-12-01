@@ -26,5 +26,25 @@ namespace ExamAPI.Services.Common
 
         /// <summary>True for "Re-Exam", "REEXAM" and any case/punctuation variant.</summary>
         public static bool IsReExam(string? examType) => Canonical(examType) == ReExam;
+
+        /// <summary>
+        /// The kind printed after an exam's name on result sheets, as the old system did: "Regular", "A.T.K.T",
+        /// "Re-Exam" or "Revaluation"; any other staff-entered type is printed as entered.
+        /// </summary>
+        public static string KindLabel(string? examType, bool isRevaluation)
+        {
+            if (isRevaluation) return "Revaluation";
+            if (IsAtkt(examType)) return "A.T.K.T";
+            if (IsReExam(examType)) return "Re-Exam";
+            return string.IsNullOrWhiteSpace(examType) || Canonical(examType) == "REGULAR" ? "Regular" : examType.Trim();
+        }
+
+        /// <summary>"December 2026 (A.T.K.T)": the name with its kind, unless the name already says it.</summary>
+        public static string NameWithKind(string? name, string? examType, bool isRevaluation)
+        {
+            var label = KindLabel(examType, isRevaluation);
+            var text = string.IsNullOrWhiteSpace(name) ? "Exam" : name.Trim();
+            return HeadTargetSpec.NormalizeKey(text).Contains(HeadTargetSpec.NormalizeKey(label)) ? text : $"{text} ({label})";
+        }
     }
 }

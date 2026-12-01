@@ -1810,6 +1810,9 @@ namespace ExamAPI.Migrations
                         .HasMaxLength(50)
                         .HasColumnType("nvarchar(50)");
 
+                    b.Property<bool>("AllOrNothing")
+                        .HasColumnType("bit");
+
                     b.Property<string>("CalculationMode")
                         .HasMaxLength(50)
                         .HasColumnType("nvarchar(50)");
@@ -1826,6 +1829,10 @@ namespace ExamAPI.Migrations
                     b.Property<string>("Expression")
                         .HasMaxLength(255)
                         .HasColumnType("nvarchar(255)");
+
+                    b.Property<string>("GraceChart")
+                        .HasMaxLength(1000)
+                        .HasColumnType("nvarchar(1000)");
 
                     b.Property<bool>("IsDeleted")
                         .ValueGeneratedOnAdd()

@@ -34,6 +34,20 @@ namespace ExamAPI.Models
 
         public int? MaxTargetCount { get; set; }
 
+        /// <summary>
+        /// Grace: give it only when every failing head/subject in scope then passes; otherwise change nothing
+        /// (no marks, no symbol). Absent or resolved work in scope can never pass, so it blocks the whole award.
+        /// </summary>
+        public bool AllOrNothing { get; set; }
+
+        /// <summary>
+        /// Grace: the per head/subject limit by that unit's out-of marks, as JSON rows
+        /// [{"upTo":50,"marks":2},{"upTo":100,"marks":3},...,{"upTo":null,"marks":10}] (upTo null = anything above).
+        /// When set it is the per-unit limit, like the old getGraceFor42 chart.
+        /// </summary>
+        [MaxLength(1000)]
+        public string? GraceChart { get; set; }
+
         [MaxLength(100)]
         public string? Target { get; set; }
 

@@ -439,6 +439,8 @@ namespace ExamAPI.Services.Ordinance
                     MaxLimit = a.MaxLimit,
                     Expression = a.Expression,
                     MaxTargetCount = a.MaxTargetCount,
+                    AllOrNothing = a.AllOrNothing,
+                    GraceChart = a.GraceChart,
                     Target = a.Target
                 }).ToList() ?? new List<RuleActionDto>()
             });
@@ -458,23 +460,195 @@ namespace ExamAPI.Services.Ordinance
         {
             if (actions == null) return;
 
+            var n = 0;
             foreach (var action in actions)
             {
-                if (!string.Equals(action.ActionType?.Trim(), "AddGrace", StringComparison.OrdinalIgnoreCase)) continue;
+                n++;
+                var type = action.ActionType?.Trim();
+                var isAddGrace = string.Equals(type, "AddGrace", StringComparison.OrdinalIgnoreCase);
 
-                var pool = action.MaxLimit ?? action.Param1Value ?? 0;
-                if (pool <= 0)
+                if (isAddGrace)
+                {
+                    var pool = action.MaxLimit ?? action.Param1Value ?? 0;
+                    if (pool <= 0)
+                    {
+                        throw new InvalidOperationException(
+                            "An AddGrace action needs a positive Max Limit (the total grace marks a student can receive under this rule). " +
+                            "Without it the grace pool is 0 and the rule would never grant grace.");
+                    }
+                }
+                else if (action.AllOrNothing)
                 {
                     throw new InvalidOperationException(
-                        "An AddGrace action needs a positive Max Limit (the total grace marks a student can receive under this rule). " +
-                        "Without it the grace pool is 0 and the rule would never grant grace.");
+                        $"Action {n}: 'All or nothing' only applies to 'Give grace marks'. Untick it for '{GetActionDetail(type ?? "").Label}'.");
+                }
+
+                if (action.MaxTargetCount.HasValue && action.MaxTargetCount.Value < 0)
+                    throw new InvalidOperationException(
+                        $"Action {n}: 'At most how many heads/subjects' cannot be negative. Enter 0 or more, or leave it blank for no limit.");
+
+                if (!string.IsNullOrWhiteSpace(action.GraceChart))
+                    ValidateGraceChart(action.GraceChart!, n);
+
+                if (!string.IsNullOrWhiteSpace(action.Expression))
+                {
+                    bool bad;
+                    try { bad = new NCalc.Expression(action.Expression).HasErrors(); }
+                    catch { bad = true; }
+                    if (bad)
+                        throw new InvalidOperationException(
+                            $"Action {n}: the formula '{action.Expression}' is not valid. Check brackets and operators, e.g. SubjectOutOf * 0.05.");
                 }
             }
         }
 
+        private static void ValidateGraceChart(string json, int n)
+        {
+            List<GraceChartRow>? rows;
+            try
+            {
+                rows = System.Text.Json.JsonSerializer.Deserialize<List<GraceChartRow>>(json,
+                    new System.Text.Json.JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+            }
+            catch (System.Text.Json.JsonException)
+            {
+                throw new InvalidOperationException(
+                    $"Action {n}: the grace chart is not valid. Use rows like [{{\"upTo\":50,\"marks\":2}},{{\"upTo\":null,\"marks\":10}}].");
+            }
+            if (rows == null || rows.Count == 0)
+                throw new InvalidOperationException($"Action {n}: the grace chart needs at least one row.");
+
+            decimal? prev = null;
+            for (var i = 0; i < rows.Count; i++)
+            {
+                var row = rows[i];
+                if (row.Marks < 0)
+                    throw new InvalidOperationException($"Action {n}: grace chart row {i + 1} has negative marks. Enter 0 or more.");
+                if (row.UpTo == null)
+                {
+                    if (i != rows.Count - 1)
+                        throw new InvalidOperationException(
+                            $"Action {n}: only the last grace chart row may have a blank 'up to' (meaning anything above). Move it to the end.");
+                    continue;
+                }
+                if (prev.HasValue && row.UpTo.Value <= prev.Value)
+                    throw new InvalidOperationException(
+                        $"Action {n}: grace chart 'up to' values must keep increasing (row {i + 1} is {row.UpTo} after {prev}).");
+                prev = row.UpTo;
+            }
+        }
+
+        private sealed class GraceChartRow
+        {
+            public decimal? UpTo { get; set; }
+            public decimal Marks { get; set; }
+        }
+
+        /// <summary>
+        /// Full save-time check of a rule's conditions and actions. Fact names are checked against
+        /// the engine registry (skipped if it has no facts, e.g. a bare test registry).
+        /// </summary>
+        public void ValidateRule(IEnumerable<RuleConditionCreateDto>? conditions, IEnumerable<RuleActionCreateDto>? actions)
+        {
+            if (conditions != null)
+            {
+                var known = new HashSet<string>(_engineRegistry.GetRegisteredFacts(), StringComparer.OrdinalIgnoreCase);
+                var ops = new[] { "==", "!=", ">", ">=", "<", "<=" };
+                var n = 0;
+                foreach (var c in conditions)
+                {
+                    n++;
+                    var fact = c.FactName?.Trim() ?? "";
+                    if (fact.Length == 0 || (known.Count > 0 && !known.Contains(fact)))
+                        throw new InvalidOperationException(
+                            $"Condition {n}: '{fact}' is not a known fact. Pick one from the list.");
+                    var detail = GetFactDetail(fact);
+                    if (!ops.Contains(c.Operator?.Trim()))
+                        throw new InvalidOperationException(
+                            $"Condition {n}: '{c.Operator}' is not a valid comparison. Use one of ==, !=, >, >=, <, <=.");
+
+                    var value = c.Value?.Trim() ?? "";
+                    if (detail.ValueKind == "yesno")
+                    {
+                        if (value != "1" && value != "0")
+                            throw new InvalidOperationException(
+                                $"Condition {n}: '{detail.Label}' is a yes/no check. Enter 1 for yes or 0 for no.");
+                    }
+                    else if (!decimal.TryParse(value, System.Globalization.NumberStyles.Float,
+                                 System.Globalization.CultureInfo.InvariantCulture, out _))
+                    {
+                        throw new InvalidOperationException(
+                            $"Condition {n}: '{detail.Label}' needs a number, e.g. 3.");
+                    }
+                }
+            }
+            ValidateActions(actions);
+        }
+
+        private static readonly Dictionary<string, FactDetailDto> FactDetailMap = BuildFactDetails();
+
+        private static Dictionary<string, FactDetailDto> BuildFactDetails()
+        {
+            var d = new Dictionary<string, FactDetailDto>(StringComparer.OrdinalIgnoreCase);
+            void Add(string name, string label, string kind, string desc) =>
+                d[name] = new FactDetailDto { Name = name, Label = label, ValueKind = kind, Description = desc };
+
+            Add("FailedHeadCount", "Failing heads/subjects", "count",
+                "Heads that failed in head-wise subjects, plus whole subjects that failed where the subject passes on its total.");
+            Add("FailedSubjectCount", "Failing subjects", "count", "Number of subjects the student failed.");
+            Add("MarksNeededLargest", "Most marks needed in any one failing head/subject", "marks",
+                "The largest shortfall to the passing mark among the failing heads/subjects.");
+            Add("MarksNeededTotal", "Total marks needed to pass everything", "marks",
+                "The sum of marks short of passing across all failing heads/subjects.");
+            Add("IsAbsent", "Absent in any head", "yesno", "Whether the student was absent in any head or subject.");
+            Add("IsCarryForward", "Has carried-forward marks", "yesno", "Whether any marks are carried forward from an earlier attempt.");
+            Add("TotalMarks", "Total marks obtained", "marks", "The student's total marks for the semester.");
+            Add("Percentage", "Percentage", "percent", "The student's percentage for the semester.");
+            Add("SemesterNo", "Semester number", "number", "The semester being processed, e.g. 3.");
+            Add("IsEvenSemester", "Even semester", "yesno", "Whether the semester number is even.");
+            Add("YearlyPercentageCreditsEarned", "Credits earned this year (%)", "percent",
+                "Percentage of the year's credits the student has earned.");
+            Add("IsATKT", "ATKT / Re-exam attempt", "yesno", "Whether this is an ATKT or re-exam attempt.");
+            Add("HasQuota", "Has any quota (NSS/NCC/Sports/DLLE/EXT/LD)", "yesno", "Whether the student belongs to any quota category.");
+            Add("IsSports", "Sports quota", "yesno", "Whether the student has the sports quota.");
+            Add("IsNCC", "NCC", "yesno", "Whether the student is in NCC.");
+            Add("IsNSS", "NSS", "yesno", "Whether the student is in NSS.");
+            Add("IsDLLE", "DLLE", "yesno", "Whether the student is in DLLE.");
+            Add("IsEXT", "EXT quota", "yesno", "Whether the student has the EXT quota.");
+            Add("IsDyslexic", "Learning disability (LD)", "yesno", "Whether the student has a learning disability.");
+            Add("GraceGivenCount", "Heads/subjects already given grace", "count",
+                "How many heads/subjects have already received grace from earlier rules.");
+            Add("QuotaGraceGivenCount", "Heads/subjects given O.229 (#) grace", "count",
+                "How many heads/subjects have already received O.229 (#) quota grace.");
+            return d;
+        }
+
+        public static FactDetailDto GetFactDetail(string name)
+        {
+            if (FactDetailMap.TryGetValue(name ?? "", out var found)) return found;
+            return new FactDetailDto { Name = name ?? "", Label = name ?? "", ValueKind = "number", Description = "" };
+        }
+
+        private static readonly Dictionary<string, ActionDetailDto> ActionDetailMap = new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["AddGrace"] = new() { Name = "AddGrace", Label = "Give grace marks", Description = "Adds grace marks to failing heads/subjects so they can pass, within the limit you set." },
+            ["UpgradeGrade"] = new() { Name = "UpgradeGrade", Label = "Raise to the next grade", Description = "Moves the subject up to the next grade." },
+            ["AddBonusSGPI"] = new() { Name = "AddBonusSGPI", Label = "Add to SGPI", Description = "Adds a bonus amount to the student's SGPI." },
+            ["DowngradeGP"] = new() { Name = "DowngradeGP", Label = "Lower the grade point", Description = "Reduces the grade point of the subject." },
+            ["SetResult"] = new() { Name = "SetResult", Label = "Set the result", Description = "Sets the student's final result, e.g. Pass or Fail." },
+            ["SetResultRemark"] = new() { Name = "SetResultRemark", Label = "Set the result remark", Description = "Writes a remark against the result." },
+            ["AllowExamAssignment"] = new() { Name = "AllowExamAssignment", Label = "Allow exam assignment", Description = "Lets the student be assigned to the ATKT / re-exam." },
+        };
+
+        public static ActionDetailDto GetActionDetail(string name)
+        {
+            if (ActionDetailMap.TryGetValue(name ?? "", out var found)) return found;
+            return new ActionDetailDto { Name = name ?? "", Label = name ?? "", Description = "" };
+        }
+
         public async Task<RuleDto> CreateRuleAsync(RuleCreateDto ruleDto)
         {
-            ValidateActions(ruleDto.Actions);
+            ValidateRule(ruleDto.Conditions, ruleDto.Actions);
 
             // Rule is not tenant-filtered, so check the rule set itself: it must be the caller's college's (or the
             // caller is the platform admin, for a shared template), otherwise rules could be planted in another college.
@@ -511,6 +685,8 @@ namespace ExamAPI.Services.Ordinance
                     MaxLimit = a.MaxLimit,
                     Expression = a.Expression,
                     MaxTargetCount = a.MaxTargetCount,
+                    AllOrNothing = a.AllOrNothing,
+                    GraceChart = a.GraceChart,
                     Target = a.Target,
                     CreatedAt = DateTime.UtcNow
                 }).ToList()
@@ -547,6 +723,8 @@ namespace ExamAPI.Services.Ordinance
                     MaxLimit = a.MaxLimit,
                     Expression = a.Expression,
                     MaxTargetCount = a.MaxTargetCount,
+                    AllOrNothing = a.AllOrNothing,
+                    GraceChart = a.GraceChart,
                     Target = a.Target
                 }).ToList() ?? new List<RuleActionDto>()
             };
@@ -554,7 +732,7 @@ namespace ExamAPI.Services.Ordinance
 
         public async Task<bool> UpdateRuleAsync(RuleUpdateDto ruleDto)
         {
-            ValidateActions(ruleDto.Actions);
+            ValidateRule(ruleDto.Conditions, ruleDto.Actions);
             var existingRule = await _context.Rules
                 .Include(r => r.Conditions.Where(c => !c.IsDeleted))
                 .Include(r => r.Actions.Where(a => !a.IsDeleted))
@@ -644,6 +822,8 @@ namespace ExamAPI.Services.Ordinance
                         existingAct.MaxLimit = aDto.MaxLimit;
                         existingAct.Expression = aDto.Expression;
                         existingAct.MaxTargetCount = aDto.MaxTargetCount;
+                        existingAct.AllOrNothing = aDto.AllOrNothing;
+                        existingAct.GraceChart = aDto.GraceChart;
                         existingAct.Target = aDto.Target;
                         existingAct.UpdatedAt = DateTime.UtcNow;
 
@@ -666,6 +846,8 @@ namespace ExamAPI.Services.Ordinance
                     MaxLimit = aDto.MaxLimit,
                     Expression = aDto.Expression,
                     MaxTargetCount = aDto.MaxTargetCount,
+                    AllOrNothing = aDto.AllOrNothing,
+                    GraceChart = aDto.GraceChart,
                     Target = aDto.Target,
                     CreatedAt = DateTime.UtcNow,
                     RuleId = existingRule.RuleId
@@ -766,6 +948,8 @@ namespace ExamAPI.Services.Ordinance
                 },
                 HeadTypes = headTypes
             };
+            metadata.FactDetails = metadata.Facts.Select(GetFactDetail).ToList();
+            metadata.ActionDetails = metadata.Actions.Select(GetActionDetail).ToList();
 
             return metadata;
         }

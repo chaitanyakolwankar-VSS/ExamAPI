@@ -291,6 +291,32 @@ public sealed class DeclareResultTests
         Assert.Equal(1, Assert.Single(await _dashboard.GetExamLifecycleAsync(_college, _ay)).GazetteGnrt);
     }
 
+    [Fact]
+    public async Task Gazette_lists_students_in_seat_order_and_marks_female_names()
+    {
+        _context.CourseMasters.Add(new CourseMaster { CourseId = _course, Name = "B.Pharm", CourseCode = "BPH", CollegeId = _college });
+        var exam = Exam("Regular");
+        void Add(string seat, string first, string? gender)
+        {
+            var s = new StudentMaster { StdMstId = Guid.NewGuid(), StudentId = "S" + seat, FirstName = first, LastName = "X", Gender = gender, CollegeId = _college };
+            _context.StudentMasters.Add(s);
+            Student(exam, seat: seat, studentId: s.StdMstId).Student = s;
+        }
+        Add("3264070", "Pradip", "Male");
+        Add("3264014", "Samyak", "Male");
+        Add("999", "Karina", "Female");
+        Add("3264017", "Pratik", null);
+        await _context.SaveChangesAsync();
+        var reports = new ExamAPI.Services.Report.ReportService(new Mock<ExamAPI.Services.Result.IResultService>().Object, _context);
+
+        var gazette = await reports.GetGazetteDataAsync(new GazetteRequestDto { ExamId = exam.ExamId, SemId = Sem, Pattern = Pattern }, _college);
+
+        Assert.Equal(new[] { "999", "3264014", "3264017", "3264070" }, gazette.Students.Select(s => s.SeatNo));
+        Assert.StartsWith("/", gazette.Students[0].StudentName);
+        Assert.DoesNotContain(gazette.Students.Skip(1), s => s.StudentName.StartsWith('/'));
+        Assert.Contains("/: Female", gazette.SymbolLegend);
+    }
+
     // ---------------------------------------------------------------- semester filter
 
     [Fact]

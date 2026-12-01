@@ -102,7 +102,7 @@ namespace ExamAPI.Services.Report
             return subjectDto;
         }
 
-        private async Task<GazetteReportDto> GetGazetteDataAsync(GazetteRequestDto request, Guid collegeId)
+        internal async Task<GazetteReportDto> GetGazetteDataAsync(GazetteRequestDto request, Guid collegeId)
         {
             var exam = await _context.Exams
                 .Include(e => e.Course)
@@ -146,7 +146,7 @@ namespace ExamAPI.Services.Report
                 CollegeBanner = branding.Banner,
                 ProgramName = programName,
                 Semester = SemesterLabel(request.SemId),
-                ExamName = exam?.Name ?? "Regular Exam",
+                ExamName = ExamTypeKeys.NameWithKind(exam?.Name, exam?.ExamType, exam?.RevaluationForExamId != null),
                 ResultDate = DateTime.Now,
                 ShowCgpi = request.CgpiForFail,
                 Students = new List<StudentResultSummaryDto>()
@@ -199,6 +199,8 @@ namespace ExamAPI.Services.Report
 
                 var student = marksMaster.Student;
                 var studentName = student != null ? StudentNames.Display(student) : "N/A";
+                // University gazette convention (old system too): "/" before a female student's name.
+                if (IsFemale(student)) studentName = "/" + studentName;
                 if (marksMaster.QuotaType == "LD") studentName = "~" + studentName;
 
                 double? calculatedCgpi = marksMaster.CGPI.HasValue ? (double)marksMaster.CGPI.Value : null;
@@ -291,7 +293,84 @@ namespace ExamAPI.Services.Report
                 reportDto.Students.Add(studentDto);
             }
 
+            // Seat number order, as the old system printed it (students without a seat number last).
+            reportDto.Students = reportDto.Students
+                .OrderBy(s => s, Comparer<StudentResultSummaryDto>.Create(CompareBySeat))
+                .ToList();
+
+            reportDto.SymbolLegend = await BuildSymbolLegendAsync(reportDto.Students, ruleSet?.RuleSetId);
+
             return reportDto;
+        }
+
+        private static bool IsFemale(StudentMaster? student)
+            => string.Equals(student?.Gender?.Trim(), "Female", StringComparison.OrdinalIgnoreCase)
+               || string.Equals(student?.Gender?.Trim(), "F", StringComparison.OrdinalIgnoreCase);
+
+        /// <summary>Seat numbers compare as numbers when both are digits ("999" before "1000"), otherwise as text; missing ones go last.</summary>
+        internal static int CompareBySeat(StudentResultSummaryDto? a, StudentResultSummaryDto? b)
+        {
+            static string Seat(StudentResultSummaryDto? s)
+            {
+                var seat = s?.SeatNo?.Trim() ?? string.Empty;
+                return seat == "N/A" ? string.Empty : seat;
+            }
+
+            var x = Seat(a);
+            var y = Seat(b);
+            if (x.Length == 0 || y.Length == 0)
+            {
+                if (x.Length != y.Length) return x.Length == 0 ? 1 : -1;
+            }
+            else if (long.TryParse(x, out var nx) && long.TryParse(y, out var ny))
+            {
+                if (nx != ny) return nx.CompareTo(ny);
+            }
+            else
+            {
+                var bySeat = StringComparer.OrdinalIgnoreCase.Compare(x, y);
+                if (bySeat != 0) return bySeat;
+            }
+            return StringComparer.OrdinalIgnoreCase.Compare(a?.StudentName, b?.StudentName);
+        }
+
+        /// <summary>
+        /// The meanings of the marks that actually appear in this gazette: "/" female, "~" learning disability, and each
+        /// grace/ordinance symbol named after the rule that applies it (the old gazette's "* : O.5045" line).
+        /// </summary>
+        private async Task<List<string>> BuildSymbolLegendAsync(List<StudentResultSummaryDto> students, Guid? ruleSetId)
+        {
+            var legend = new List<string>();
+            if (students.Any(s => s.StudentName.TrimStart('~').StartsWith('/'))) legend.Add("/: Female");
+            if (students.Any(s => s.StudentName.StartsWith('~'))) legend.Add("~: Learning disability");
+
+            var used = students
+                .SelectMany(s => s.Subjects)
+                .SelectMany(sub => new[] { sub.Grace ?? string.Empty }.Concat(sub.Heads.Select(h => h.Grace ?? string.Empty)))
+                .SelectMany(g => g)
+                .Where(c => !char.IsWhiteSpace(c) && !char.IsLetterOrDigit(c))
+                .Distinct()
+                .ToList();
+            if (used.Count == 0) return legend;
+
+            var rules = ruleSetId.HasValue
+                ? await _context.Rules
+                    .Where(r => r.RuleSetId == ruleSetId && !r.IsDeleted && r.OrdinanceSymbol != null && r.OrdinanceSymbol != "")
+                    .Select(r => new { r.OrdinanceSymbol, r.Name, r.Priority })
+                    .ToListAsync()
+                : new();
+
+            foreach (var symbol in used)
+            {
+                var names = rules
+                    .Where(r => r.OrdinanceSymbol!.Contains(symbol))
+                    .OrderBy(r => r.Priority)
+                    .Select(r => r.Name.Trim())
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+                legend.Add($"{symbol}: {(names.Count > 0 ? string.Join(", ", names) : "Grace")}");
+            }
+            return legend;
         }
 
         /// <summary>Marks the gazette as generated on the exam's DeclareResult row (dashboard "Gazette" stage).</summary>
@@ -321,13 +400,17 @@ namespace ExamAPI.Services.Report
         {
             var reportDto = await GetGazetteDataAsync(request, collegeId);
             await RecordGazetteAsync(request, collegeId);
+            return BuildGazetteExcel(reportDto, request);
+        }
 
+        internal static byte[] BuildGazetteExcel(GazetteReportDto reportDto, GazetteRequestDto request)
+        {
             using var workbook = ExcelStyles.NewWorkbook();
             var worksheet = workbook.Worksheets.Add("Gazette");
             worksheet.Style.Font.FontName = "Arial";
             worksheet.Style.Font.FontSize = 8;
 
-            var studentsPerPage = Math.Clamp(request.StudentsPerPage, 1, 4);
+            var studentsPerPage = Math.Clamp(request.StudentsPerPage, 1, GazetteDocument.MaxStudentsPerPage);
             var subjectsPerRow = Math.Clamp(request.SubjectsPerRow, 1, 6);
             var studentChunks = reportDto.Students.Chunk(studentsPerPage).ToList();
 
@@ -343,7 +426,7 @@ namespace ExamAPI.Services.Report
             page.Margins.Header = 0.0;
             page.Margins.Footer = 0.0;
             page.FitToPages(1, 0);
-            page.SetRowsToRepeatAtTop(1, 5); // Rows 1 to 5 repeat on every printed page
+            page.SetRowsToRepeatAtTop(1, 3); // Banner, title and column header repeat on every printed page
 
             int currentRow = 1;
 
@@ -354,34 +437,15 @@ namespace ExamAPI.Services.Report
             worksheet.Range(brandingRow, 1, brandingRow, totalColumns).Merge();
             currentRow++;
 
-            // Header: Program & Date
-            int halfCols = Math.Max(totalColumns / 2, 1);
-            worksheet.Range(currentRow, 1, currentRow, halfCols).Merge();
-            worksheet.Cell(currentRow, 1).Value = $"Program Name: {reportDto.ProgramName}";
+            // Title row: one merged, centred line (the Result Date is printed by the signature block).
+            worksheet.Range(currentRow, 1, currentRow, totalColumns).Merge();
+            worksheet.Cell(currentRow, 1).Value = $"Result Sheet: {reportDto.ProgramName}  -  {reportDto.Semester}  -  {reportDto.ExamName}";
             worksheet.Cell(currentRow, 1).Style.Font.Bold = true;
             worksheet.Cell(currentRow, 1).Style.Font.FontSize = 12;
-
-            worksheet.Range(currentRow, halfCols + 1, currentRow, totalColumns).Merge();
-            worksheet.Cell(currentRow, halfCols + 1).Value = $"Result Date : {reportDto.ResultDate:dd/MM/yyyy}";
-            worksheet.Cell(currentRow, halfCols + 1).Style.Font.Bold = true;
-            worksheet.Cell(currentRow, halfCols + 1).Style.Font.FontSize = 12;
-            worksheet.Cell(currentRow, halfCols + 1).Style.Alignment.Horizontal = XLAlignmentHorizontalValues.Right;
+            worksheet.Cell(currentRow, 1).Style.Alignment.Horizontal = XLAlignmentHorizontalValues.Center;
+            worksheet.Cell(currentRow, 1).Style.Alignment.Vertical = XLAlignmentVerticalValues.Center;
+            worksheet.Row(currentRow).Height = 20;
             currentRow++;
-
-            // Header: Semester & Exam
-            worksheet.Range(currentRow, 1, currentRow, halfCols).Merge();
-            worksheet.Cell(currentRow, 1).Value = $"{reportDto.Semester}";
-            worksheet.Cell(currentRow, 1).Style.Font.Bold = true;
-            worksheet.Cell(currentRow, 1).Style.Font.FontSize = 12;
-
-            worksheet.Range(currentRow, halfCols + 1, currentRow, totalColumns).Merge();
-            worksheet.Cell(currentRow, halfCols + 1).Value = $"Exam: {reportDto.ExamName}";
-            worksheet.Cell(currentRow, halfCols + 1).Style.Font.Bold = true;
-            worksheet.Cell(currentRow, halfCols + 1).Style.Font.FontSize = 12;
-            worksheet.Cell(currentRow, halfCols + 1).Style.Alignment.Horizontal = XLAlignmentHorizontalValues.Right;
-            currentRow++;
-
-            currentRow++; // Empty row
 
             int headerRow = currentRow;
             // Add Table Headers
@@ -428,8 +492,16 @@ namespace ExamAPI.Services.Report
 
             foreach (var chunk in studentChunks)
             {
+                var firstOnPage = true;
                 foreach (var student in chunk)
                 {
+                    if (!firstOnPage)
+                    {
+                        worksheet.Row(currentRow).Height = 4; // breathing room between students
+                        currentRow++;
+                    }
+                    firstOnPage = false;
+
                     var subjectRows = student.Subjects.Chunk(subjectsPerRow).ToList();
                     if (subjectRows.Count == 0)
                     {
@@ -504,8 +576,30 @@ namespace ExamAPI.Services.Report
                     worksheet.Range(startRow, 2 + subjectsPerRow, startRow + rowSpan - 1, totalColumns).Style.Alignment.Vertical = XLAlignmentVerticalValues.Center;
                 }
 
-                // Add legends at the end of each page chunk
+                currentRow++; // gap above the signatures
+                // Signature block, as on the PDF: a tall empty row to sign in (Result Date at its left),
+                // then each role under a line.
+                worksheet.Row(currentRow).Height = 26;
+                worksheet.Range(currentRow, 1, currentRow, 2).Merge();
+                worksheet.Cell(currentRow, 1).Value = $"Result Date: {reportDto.ResultDate:dd/MM/yyyy}";
+                worksheet.Cell(currentRow, 1).Style.Alignment.Horizontal = XLAlignmentHorizontalValues.Left;
+                worksheet.Cell(currentRow, 1).Style.Alignment.Vertical = XLAlignmentVerticalValues.Bottom;
                 currentRow++;
+                var signatories = GazetteDocument.Signatories;
+                for (int i = 0; i < signatories.Length; i++)
+                {
+                    var start = 1 + (int)Math.Round(i * (totalColumns - 2) / (double)(signatories.Length - 1));
+                    var end = Math.Min(start + 1, totalColumns);
+                    var sign = worksheet.Range(currentRow, start, currentRow, end);
+                    sign.Merge();
+                    sign.Value = signatories[i];
+                    sign.Style.Border.TopBorder = XLBorderStyleValues.Thin;
+                    sign.Style.Alignment.Horizontal = XLAlignmentHorizontalValues.Center;
+                    sign.Style.Font.Bold = true;
+                }
+                currentRow++;
+
+                // Legends close each page, below the signatures.
                 var subjectText = string.Join("  |  ", distinctSubjects.Select(s => $"{s.SubjectCode}: {s.SubjectName ?? "-"}"));
                 worksheet.Range(currentRow, 1, currentRow, totalColumns).Merge();
                 worksheet.Cell(currentRow, 1).Value = "Subjects: " + subjectText;
@@ -516,6 +610,7 @@ namespace ExamAPI.Services.Report
                 currentRow++;
 
                 var abbrText = "C: Credits  |  G: Grade  |  GP: Grade Point  |  CG: Credits * Grade Point  |  CE: Credits Earned  |  SGPA: Semester Grade Point Average  |  CGPI: Cumulative Grade Point Index  |  --: Not Applicable  |  F: Fail  |  AB: Absent";
+                if (reportDto.SymbolLegend.Count > 0) abbrText += "  |  " + string.Join("  |  ", reportDto.SymbolLegend);
                 worksheet.Range(currentRow, 1, currentRow, totalColumns).Merge();
                 worksheet.Cell(currentRow, 1).Value = "Abbreviations: " + abbrText;
                 worksheet.Cell(currentRow, 1).Style.Alignment.WrapText = true;
@@ -543,7 +638,7 @@ namespace ExamAPI.Services.Report
             ExcelStyles.SetWidth(worksheet.Column(c), 12); // Remark
 
             // Banner (full-width header, replaces the name text) -> logo + name -> name only.
-            if (ExcelBranding.TryAddBanner(worksheet, reportDto.CollegeBanner, brandingRow, totalColumns, 1) == 0)
+            if (ExcelBranding.TryAddBanner(worksheet, reportDto.CollegeBanner, brandingRow, totalColumns, 1, 2000, 80) == 0)
             {
                 worksheet.Cell(brandingRow, 1).Value = reportDto.CollegeName;
                 worksheet.Cell(brandingRow, 1).Style.Font.Bold = true;

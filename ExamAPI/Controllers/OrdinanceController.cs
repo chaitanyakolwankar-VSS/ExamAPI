@@ -277,6 +277,21 @@ namespace ExamAPI.Controllers
             return Ok(new ApiResponseDto<object> { Success = true, Message = "Rule deleted successfully." });
         }
 
+        // === Test on a student (nothing is saved) ===
+        [HttpPost("Preview")]
+        public async Task<IActionResult> Preview([FromBody] OrdinancePreviewRequestDto request, [FromServices] IOrdinancePreviewService previewService)
+        {
+            var collegeIdClaim = User.FindFirstValue("CollegeId");
+            if (string.IsNullOrEmpty(collegeIdClaim) || !Guid.TryParse(collegeIdClaim, out var collegeId))
+            {
+                return Unauthorized(new ApiResponseDto<object> { Success = false, Message = "Invalid or missing CollegeId in token." });
+            }
+
+            var outcome = await previewService.PreviewAsync(request.ExamId, request.SeatNo, collegeId);
+            if (outcome.Response.Success) return Ok(outcome.Response);
+            return outcome.NotFound ? NotFound(outcome.Response) : BadRequest(outcome.Response);
+        }
+
         // === Metadata Endpoints ===
         [HttpGet("Metadata")]
         public async Task<IActionResult> GetEngineMetadata()

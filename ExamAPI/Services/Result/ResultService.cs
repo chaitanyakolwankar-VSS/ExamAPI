@@ -94,21 +94,7 @@ namespace ExamAPI.Services.Result
                 }
 
                 // 4. Fetch RuleSet. Link via ExamType field, falling back to name matching for backward compatibility.
-                var ruleSets = await _context.RuleSets
-                    .Include(rs => rs.Rules!.Where(r => r.IsEnabled).OrderBy(r => r.Priority))
-                        .ThenInclude(r => r.Conditions)
-                    .Include(rs => rs.Rules!.Where(r => r.IsEnabled).OrderBy(r => r.Priority))
-                        .ThenInclude(r => r.Actions)
-                    .Include(rs => rs.Pattern)
-                    .Include(rs => rs.GradeMaster)
-                        .ThenInclude(gm => gm!.Thresholds)
-                    .Where(rs => rs.Pattern!.PatternName == request.Pattern && rs.IsActive && !rs.IsDeleted)
-                    .ToListAsync();
-
-                var ruleSet = ruleSets.FirstOrDefault(rs =>
-                    (rs.ExamType != null && ExamTypeKeys.Canonical(rs.ExamType) == ExamTypeKeys.Canonical(exam.ExamType)) ||
-                    (rs.ExamType == null && IsRuleSetForExamType(rs.Name, exam.ExamType))
-                );
+                var ruleSet = await FindRuleSetAsync(request.Pattern, exam, includeDisabledRules: false);
 
                 if (ruleSet == null)
                 {
@@ -165,6 +151,46 @@ namespace ExamAPI.Services.Result
         {
             if (marksMaster.StudentMarks == null) return;
 
+            await RunPipelineAsync(marksMaster, ruleSet.Rules, ruleSet.GradeMaster, resolutionLimits, trace: null, dryRun: false);
+            await UpdateAcademicRecord(marksMaster);
+        }
+
+        /// <summary>
+        /// "Test on a student": runs the very same pipeline as result processing on a student's detached
+        /// (AsNoTracking) marks and never touches the database. <paramref name="rules"/> may be empty to get the
+        /// "before the ordinance" verdict. Records into <paramref name="trace"/> when it is given.
+        /// </summary>
+        internal Task DryRunAsync(MarksMaster marksMaster, IEnumerable<Rule> rules, GradeMaster? gradeMaster,
+            IReadOnlyDictionary<Guid, int> resolutionLimits, RuleTrace? trace)
+            => RunPipelineAsync(marksMaster, rules, gradeMaster, resolutionLimits, trace, dryRun: true);
+
+        /// <summary>
+        /// Loads the rule set for a pattern + exam type. Result processing wants enabled rules only; the preview
+        /// also wants the disabled ones so it can list them.
+        /// </summary>
+        internal async Task<RuleSet?> FindRuleSetAsync(string? pattern, ExamMaster exam, bool includeDisabledRules)
+        {
+            var ruleSets = await _context.RuleSets
+                .Include(rs => rs.Rules!.Where(r => includeDisabledRules || r.IsEnabled).OrderBy(r => r.Priority))
+                    .ThenInclude(r => r.Conditions)
+                .Include(rs => rs.Rules!.Where(r => includeDisabledRules || r.IsEnabled).OrderBy(r => r.Priority))
+                    .ThenInclude(r => r.Actions)
+                .Include(rs => rs.Pattern)
+                .Include(rs => rs.GradeMaster)
+                    .ThenInclude(gm => gm!.Thresholds)
+                .Where(rs => rs.Pattern!.PatternName == pattern && rs.IsActive && !rs.IsDeleted)
+                .ToListAsync();
+
+            return ruleSets.FirstOrDefault(rs =>
+                (rs.ExamType != null && ExamTypeKeys.Canonical(rs.ExamType) == ExamTypeKeys.Canonical(exam.ExamType)) ||
+                (rs.ExamType == null && IsRuleSetForExamType(rs.Name, exam.ExamType)));
+        }
+
+        private async Task RunPipelineAsync(MarksMaster marksMaster, IEnumerable<Rule>? rules, GradeMaster? gradeMaster,
+            IReadOnlyDictionary<Guid, int> resolutionLimits, RuleTrace? trace, bool dryRun)
+        {
+            if (marksMaster.StudentMarks == null) return;
+
             // Back to what staff typed: marks = raw, no resolution, no grace symbol.
             foreach (var sm in marksMaster.StudentMarks)
             {
@@ -185,19 +211,37 @@ namespace ExamAPI.Services.Result
 
             // The subject rows must exist before Phase 1b so a combined-subject grace award has
             // somewhere to land; Phase 2 then fills in the totals and the verdict.
-            EnsureSubjectResults(marksMaster);
+            EnsureSubjectResults(marksMaster, dryRun);
 
             // Phase 1: Rule Evaluation & Sorting Actions
             var pendingActions = new List<(Rule Rule, RuleAction Action)>();
-            foreach (var rule in ruleSet.Rules)
+            Rule? stoppedBy = null;
+            foreach (var rule in rules ?? Enumerable.Empty<Rule>())
             {
-                if (await EvaluateRule(marksMaster.Student, marksMaster, rule))
+                if (stoppedBy != null)
+                {
+                    // Only reached with a trace: show the rest as "not checked" instead of dropping them.
+                    if (trace == null) break;
+                    var skipped = trace.For(rule);
+                    skipped.SkippedByStop = true;
+                    skipped.StoppedBy = stoppedBy.Name;
+                    continue;
+                }
+
+                var met = trace == null
+                    ? await EvaluateRule(marksMaster.Student, marksMaster, rule)
+                    : await EvaluateRuleTraced(marksMaster.Student, marksMaster, rule, trace.For(rule));
+                if (met)
                 {
                     foreach (var action in rule.Actions)
                     {
                         pendingActions.Add((rule, action));
                     }
-                    if (rule.StopOnSuccess) break;
+                    if (rule.StopOnSuccess)
+                    {
+                        if (trace == null) break;
+                        stoppedBy = rule;
+                    }
                 }
             }
 
@@ -207,12 +251,12 @@ namespace ExamAPI.Services.Result
                 var handler = _registry.GetActionHandler(action.ActionType);
                 if (handler != null)
                 {
-                    await handler.ExecuteAsync(marksMaster, action, rule.OrdinanceSymbol);
+                    await ExecuteActionAsync(handler, marksMaster, rule, action, trace);
                 }
             }
 
             // Phase 2: Calculate Base GradePoints
-            CalculateBaseGradePoints(marksMaster, ruleSet);
+            CalculateBaseGradePoints(marksMaster, gradeMaster);
 
             // Phase 3: Downgrade GP Handlers
             foreach (var (rule, action) in pendingActions.Where(x => x.Action.ActionType == "DowngradeGP"))
@@ -220,7 +264,7 @@ namespace ExamAPI.Services.Result
                 var handler = _registry.GetActionHandler(action.ActionType);
                 if (handler != null)
                 {
-                    await handler.ExecuteAsync(marksMaster, action, rule.OrdinanceSymbol);
+                    await ExecuteActionAsync(handler, marksMaster, rule, action, trace);
                 }
             }
 
@@ -233,7 +277,7 @@ namespace ExamAPI.Services.Result
                 var handler = _registry.GetActionHandler(action.ActionType);
                 if (handler != null)
                 {
-                    await handler.ExecuteAsync(marksMaster, action, rule.OrdinanceSymbol);
+                    await ExecuteActionAsync(handler, marksMaster, rule, action, trace);
                 }
             }
 
@@ -243,19 +287,18 @@ namespace ExamAPI.Services.Result
                 var handler = _registry.GetActionHandler(action.ActionType);
                 if (handler != null)
                 {
-                    await handler.ExecuteAsync(marksMaster, action, rule.OrdinanceSymbol);
+                    await ExecuteActionAsync(handler, marksMaster, rule, action, trace);
                 }
             }
 
             marksMaster.SGPI = (decimal)Math.Round((double)(marksMaster.SGPI ?? 0), 2);
-            await UpdateAcademicRecord(marksMaster);
         }
 
         /// <summary>
         /// Creates the missing StudentSubjectResult rows for this student and clears the grace
         /// from the previous run, so the pipeline always has one row per subject to write to.
         /// </summary>
-        private void EnsureSubjectResults(MarksMaster marksMaster)
+        private void EnsureSubjectResults(MarksMaster marksMaster, bool dryRun = false)
         {
             marksMaster.SubjectResults ??= new List<StudentSubjectResult>();
 
@@ -268,7 +311,7 @@ namespace ExamAPI.Services.Result
             foreach (var orphan in marksMaster.SubjectResults.Where(r => !liveSubjectIds.Contains(r.SubjectId)).ToList())
             {
                 marksMaster.SubjectResults.Remove(orphan);
-                _context.StudentSubjectResults.Remove(orphan);
+                if (!dryRun) _context.StudentSubjectResults.Remove(orphan);
             }
 
             foreach (var group in marksMaster.StudentMarks!.GroupBy(sm => sm.SubjectId))
@@ -285,7 +328,7 @@ namespace ExamAPI.Services.Result
                         SubjectId = subjectId
                     };
                     marksMaster.SubjectResults.Add(subjectResult);
-                    _context.StudentSubjectResults.Add(subjectResult);
+                    if (!dryRun) _context.StudentSubjectResults.Add(subjectResult);
                 }
 
                 // Carry the loaded credit config across so SGPI can read TotalCredits without
@@ -298,7 +341,7 @@ namespace ExamAPI.Services.Result
             }
         }
 
-        private void CalculateBaseGradePoints(MarksMaster marksMaster, RuleSet ruleSet)
+        private void CalculateBaseGradePoints(MarksMaster marksMaster, GradeMaster? gradeMaster)
         {
             bool isFail = false;
 
@@ -321,7 +364,7 @@ namespace ExamAPI.Services.Result
                 // A failed subject is graded F / 0 without a grade-table lookup, so a hole in the
                 // table can never abort the batch on behalf of a subject that needs no grade.
                 var (gp, gradeStr) = subjectPassed
-                    ? GetGradePointFromPercentage(percentage, ruleSet.GradeMaster)
+                    ? GetGradePointFromPercentage(percentage, gradeMaster)
                     : (0d, FAIL_GRADE);
 
                 subjectResult.ObtainedTotal = obtainedTotal;
@@ -472,6 +515,46 @@ namespace ExamAPI.Services.Result
                 .Select(r => $"{r.Subject?.SubjectCode}: {r.GraceApplied}{r.GraceSymbol}") ?? Enumerable.Empty<string>());
 
             return string.Join(", ", notes);
+        }
+
+        private static Task ExecuteActionAsync(IActionHandler handler, MarksMaster marksMaster, Rule rule, RuleAction action, RuleTrace? trace)
+        {
+            if (trace == null) return handler.ExecuteAsync(marksMaster, action, rule.OrdinanceSymbol);
+
+            var entry = trace.For(rule);
+            if (handler is Engine.ActionHandlers.AddGraceHandler grace)
+            {
+                var graceTrace = new GraceTrace();
+                entry.Actions.Add((action, graceTrace));
+                return grace.ExecuteAsync(marksMaster, action, rule.OrdinanceSymbol, graceTrace);
+            }
+
+            entry.Actions.Add((action, null));
+            return handler.ExecuteAsync(marksMaster, action, rule.OrdinanceSymbol);
+        }
+
+        /// <summary>Same verdict as <see cref="EvaluateRule"/>, but every condition is evaluated and recorded.</summary>
+        private async Task<bool> EvaluateRuleTraced(StudentMaster student, MarksMaster marksMaster, Rule rule, RuleTraceEntry entry)
+        {
+            var all = true;
+            foreach (var condition in rule.Conditions)
+            {
+                var provider = _registry.GetFactProvider(condition.FactName);
+                if (provider == null)
+                {
+                    throw new InvalidOperationException($"Fact provider for '{condition.FactName}' not found. Rule evaluation aborted.");
+                }
+
+                double factValue = await provider.GetValueAsync(student, marksMaster);
+                var met = CompareValues(factValue, condition.Operator, condition.Value);
+                entry.Conditions.Add(new ConditionTrace
+                {
+                    FactName = condition.FactName, Operator = condition.Operator, Value = condition.Value, Actual = factValue, Met = met
+                });
+                all &= met;
+            }
+            entry.ConditionsMet = all;
+            return all;
         }
 
         private async Task<bool> EvaluateRule(StudentMaster student, MarksMaster marksMaster, Rule rule)

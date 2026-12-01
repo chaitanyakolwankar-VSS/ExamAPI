@@ -20,13 +20,39 @@ namespace ExamAPI.Services.Result.Engine.ActionHandlers
         /// One thing grace can be spent on: a single failing head (head-wise subject) or a whole
         /// failing subject (combined), where the award lands on the subject result instead.
         /// </summary>
-        private sealed record GraceTarget(int Required, int UnitOutOf, StudentMarks? Head, StudentSubjectResult? SubjectResult);
+        private sealed record GraceTarget(int Required, int UnitOutOf, StudentMarks? Head, StudentSubjectResult? SubjectResult, bool Uncurable = false);
+
+        private sealed class ChartRow
+        {
+            public decimal? UpTo { get; set; }
+            public decimal Marks { get; set; }
+        }
 
         public Task ExecuteAsync(MarksMaster marksMaster, RuleAction action, string? symbol)
+            => ExecuteAsync(marksMaster, action, symbol, null);
+
+        /// <summary>
+        /// Same as the interface method; <paramref name="trace"/> (null in normal processing) records what
+        /// was given and, when nothing was, why -- used only by the "test on a student" preview.
+        /// </summary>
+        public Task ExecuteAsync(MarksMaster marksMaster, RuleAction action, string? symbol, GraceTrace? trace)
         {
             if (marksMaster.StudentMarks == null) return Task.CompletedTask;
 
-            var targets = BuildGraceTargets(marksMaster, action)
+            // A configured chart that cannot be read grants nothing; it must never throw.
+            List<ChartRow>? chart = null;
+            if (!string.IsNullOrWhiteSpace(action.GraceChart))
+            {
+                chart = ParseChart(action.GraceChart);
+                if (chart == null)
+                {
+                    if (trace != null) { trace.AllOrNothing = action.AllOrNothing; trace.Reason = "the grace chart on this rule could not be read"; }
+                    return Task.CompletedTask;
+                }
+            }
+
+            var allOrNothing = action.AllOrNothing;
+            var targets = BuildGraceTargets(marksMaster, action, allOrNothing)
                 .OrderBy(target => target.Required)
                 .ToList();
 
@@ -34,18 +60,66 @@ namespace ExamAPI.Services.Result.Engine.ActionHandlers
             // refuses to save an AddGrace rule whose pool would be zero.
             decimal totalGraceAvailable = action.MaxLimit ?? action.Param1Value ?? 0;
             var maxTargetCount = action.MaxTargetCount.GetValueOrDefault();
-            var appliedTargetCount = 0;
             var aggregateOutOf = marksMaster.StudentMarks.Sum(SubjectPassEvaluator.GetHeadOutOf);
+
+            if (trace != null) trace.AllOrNothing = allOrNothing;
+
+            if (allOrNothing)
+            {
+                // Plan first, mutate only when every failing unit in scope can be cured.
+                if (targets.Count == 0) { if (trace != null) trace.Reason = NoTargetsReason; return Task.CompletedTask; }
+                if (maxTargetCount > 0 && targets.Count > maxTargetCount)
+                {
+                    if (trace != null) trace.Reason = $"{targets.Count} heads/subjects are failing, the most allowed is {maxTargetCount}";
+                    return Task.CompletedTask;
+                }
+                if (targets.Any(t => t.Uncurable))
+                {
+                    if (trace != null) trace.Reason = $"{LabelOf(marksMaster, targets.First(t => t.Uncurable))} is absent or already resolved (^), so it cannot be given grace";
+                    return Task.CompletedTask;
+                }
+                if (targets.Sum(t => (decimal)t.Required) > totalGraceAvailable)
+                {
+                    if (trace != null) trace.Reason = $"together they need {targets.Sum(t => t.Required)} marks, the total limit is {totalGraceAvailable}";
+                    return Task.CompletedTask;
+                }
+                if (targets.Any(t => t.Required > PerUnitLimit(action, chart, aggregateOutOf, t.UnitOutOf)))
+                {
+                    if (trace != null)
+                    {
+                        var worst = targets
+                            .Where(t => t.Required > PerUnitLimit(action, chart, aggregateOutOf, t.UnitOutOf))
+                            .OrderByDescending(t => t.Required).First();
+                        trace.Reason = $"{LabelOf(marksMaster, worst)} needs {worst.Required} marks, the limit is {PerUnitLimit(action, chart, aggregateOutOf, worst.UnitOutOf):0.##} per head/subject";
+                    }
+                    return Task.CompletedTask;
+                }
+
+                foreach (var target in targets)
+                {
+                    if (ApplyGrace(target, symbol)) trace?.Given.Add($"{target.Required}{symbol} to {LabelOf(marksMaster, target)}");
+                }
+                return Task.CompletedTask;
+            }
+
+            if (targets.Count == 0 && trace != null) trace.Reason = NoTargetsReason;
+
+            var appliedTargetCount = 0;
 
             foreach (var target in targets)
             {
-                if (totalGraceAvailable <= 0) break;
-                if (maxTargetCount > 0 && appliedTargetCount >= maxTargetCount) break;
+                if (totalGraceAvailable <= 0)
+                {
+                    trace?.Skipped.Add($"{LabelOf(marksMaster, target)} needs {target.Required} marks, but the total grace limit is used up");
+                    continue;
+                }
+                if (maxTargetCount > 0 && appliedTargetCount >= maxTargetCount)
+                {
+                    trace?.Skipped.Add($"{LabelOf(marksMaster, target)}: grace already given to the most heads/subjects allowed ({maxTargetCount})");
+                    continue;
+                }
 
-                decimal limit1 = CalculateActionLimit(action.Param1Type, action.Param1Value, aggregateOutOf, target.UnitOutOf, false, action.Expression);
-                decimal limit2 = CalculateActionLimit(action.Param2Type, action.Param2Value, aggregateOutOf, target.UnitOutOf, true, action.Expression);
-
-                decimal allowedForThisSubject = CalculateAllowedGrace(action.CalculationMode, limit1, limit2);
+                decimal allowedForThisSubject = PerUnitLimit(action, chart, aggregateOutOf, target.UnitOutOf);
                 allowedForThisSubject = Math.Min(allowedForThisSubject, totalGraceAvailable);
 
                 if (target.Required <= allowedForThisSubject)
@@ -54,13 +128,57 @@ namespace ExamAPI.Services.Result.Engine.ActionHandlers
                     if (!ApplyGrace(target, symbol)) continue;
                     totalGraceAvailable -= target.Required;
                     appliedTargetCount++;
+                    trace?.Given.Add($"{target.Required}{symbol} to {LabelOf(marksMaster, target)}");
+                }
+                else
+                {
+                    trace?.Skipped.Add($"{LabelOf(marksMaster, target)} needs {target.Required} marks, the limit is {allowedForThisSubject:0.##} per head/subject");
                 }
             }
 
             return Task.CompletedTask;
         }
 
-        private static IEnumerable<GraceTarget> BuildGraceTargets(MarksMaster marksMaster, RuleAction action)
+        /// <summary>
+        /// Per-unit cap: the chart value for the unit's out-of when a chart is set (further capped
+        /// by Param1/Param2 only when Param1Type is set), otherwise the Param1/Param2 limits.
+        /// </summary>
+        private static decimal PerUnitLimit(RuleAction action, List<ChartRow>? chart, int aggregateOutOf, int unitOutOf)
+        {
+            decimal ParamLimit() => CalculateAllowedGrace(
+                action.CalculationMode,
+                CalculateActionLimit(action.Param1Type, action.Param1Value, aggregateOutOf, unitOutOf, false, action.Expression),
+                CalculateActionLimit(action.Param2Type, action.Param2Value, aggregateOutOf, unitOutOf, true, action.Expression));
+
+            if (chart == null) return ParamLimit();
+
+            var chartLimit = ChartLimit(chart, unitOutOf);
+            return string.IsNullOrWhiteSpace(action.Param1Type) ? chartLimit : Math.Min(chartLimit, ParamLimit());
+        }
+
+        private static List<ChartRow>? ParseChart(string json)
+        {
+            try
+            {
+                var rows = System.Text.Json.JsonSerializer.Deserialize<List<ChartRow>>(
+                    json, new System.Text.Json.JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+                return rows == null || rows.Count == 0 || rows.Any(r => r == null) ? null : rows;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static decimal ChartLimit(List<ChartRow> chart, int outOf)
+        {
+            if (outOf <= 0) return 0;
+            var bounded = chart.Where(r => r.UpTo.HasValue).OrderBy(r => r.UpTo!.Value).FirstOrDefault(r => r.UpTo!.Value >= outOf);
+            if (bounded != null) return bounded.Marks;
+            return chart.FirstOrDefault(r => !r.UpTo.HasValue)?.Marks ?? 0;
+        }
+
+        private static IEnumerable<GraceTarget> BuildGraceTargets(MarksMaster marksMaster, RuleAction action, bool includeUncurable)
         {
             // The same parser assignment uses, so a head-named target ("ESE") matches the printed
             // HeadType label as well as the positional key. Keyword targets keep their meaning:
@@ -82,14 +200,15 @@ namespace ExamAPI.Services.Result.Engine.ActionHandlers
                     if (spec.RestrictsHeads || verdict.IsPassed) continue;
 
                     var subjectResult = marksMaster.SubjectResults?.FirstOrDefault(r => r.SubjectId == group.Key);
-                    if (subjectResult == null) continue;
 
-                    // Absence (all or partial) is the result for that subject; grace must not pass it.
-                    if (group.Any(sm => sm.IsAbsent)) continue;
-
-                    // Resolution (^) is the remedy for the heads it touched: one resolved head
-                    // takes the whole combined subject out of ordinance grace.
-                    if (group.Any(IsResolved)) continue;
+                    // Absence (all or partial) is the result for that subject, and resolution (^)
+                    // is the remedy for the heads it touched: neither can be graced. An
+                    // all-or-nothing action still counts them as failing units it cannot cure.
+                    if (subjectResult == null || group.Any(sm => sm.IsAbsent) || group.Any(IsResolved))
+                    {
+                        if (includeUncurable) yield return new GraceTarget(verdict.Deficit, verdict.OutOfTotal, null, subjectResult, true);
+                        continue;
+                    }
 
                     // The verdict reads StudentMarks only, so grace an earlier action already
                     // awarded is not in it. Only the deficit still standing is up for grace.
@@ -100,17 +219,38 @@ namespace ExamAPI.Services.Result.Engine.ActionHandlers
                     continue;
                 }
 
-                foreach (var sm in group.Where(sm => sm.Marks.HasValue && !SubjectPassEvaluator.IsHeadPassed(sm)))
+                foreach (var sm in group.Where(sm => includeUncurable
+                    ? (sm.IsAbsent || !SubjectPassEvaluator.IsHeadPassed(sm))
+                    : (sm.Marks.HasValue && !SubjectPassEvaluator.IsHeadPassed(sm))))
                 {
                     if (!spec.MatchesHead(sm)) continue;
 
-                    // A resolved head is skipped; the subject's other heads stay eligible.
-                    if (IsResolved(sm)) continue;
+                    // A resolved or absent head is skipped; the subject's other heads stay eligible.
+                    // An all-or-nothing action still counts it as a failing unit it cannot cure.
+                    if (IsResolved(sm) || (includeUncurable && (sm.IsAbsent || !sm.Marks.HasValue)))
+                    {
+                        if (includeUncurable)
+                            yield return new GraceTarget(Math.Max(0, SubjectPassEvaluator.GetHeadPass(sm) - (sm.Marks ?? 0)), SubjectPassEvaluator.GetHeadOutOf(sm), sm, null, true);
+                        continue;
+                    }
 
                     var required = SubjectPassEvaluator.GetHeadPass(sm) - (sm.Marks ?? 0);
                     yield return new GraceTarget(required, SubjectPassEvaluator.GetHeadOutOf(sm), sm, null);
                 }
             }
+        }
+
+        private const string NoTargetsReason = "no failing head/subject to give grace to";
+
+        /// <summary>"CSC601 ESE" for a head, "CSC601" for a whole combined subject. Display only (preview trace).</summary>
+        private static string LabelOf(MarksMaster marksMaster, GraceTarget target)
+        {
+            if (target.Head is StudentMarks head)
+                return $"{head.Subject?.SubjectCode} {SubjectPassEvaluator.GetHeadLabel(head)}".Trim();
+
+            var subjectId = target.SubjectResult?.SubjectId;
+            var code = marksMaster.StudentMarks?.FirstOrDefault(sm => sm.SubjectId == subjectId)?.Subject?.SubjectCode;
+            return string.IsNullOrWhiteSpace(code) ? "this subject" : code;
         }
 
         /// <summary>True when marks entry resolved (^) this head, by amount or by the symbol.</summary>

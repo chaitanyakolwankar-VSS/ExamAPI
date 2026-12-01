@@ -125,6 +125,8 @@ namespace ExamAPI.DTOs
         public string? Expression { get; set; }
         public int? MaxTargetCount { get; set; }
         public string? Target { get; set; }
+        public bool AllOrNothing { get; set; }
+        public string? GraceChart { get; set; }
     }
 
     public class RuleActionCreateDto
@@ -140,6 +142,8 @@ namespace ExamAPI.DTOs
         public string? Expression { get; set; }
         public int? MaxTargetCount { get; set; }
         public string? Target { get; set; }
+        public bool AllOrNothing { get; set; }
+        public string? GraceChart { get; set; }
     }
 
     public class RuleDto
@@ -194,5 +198,96 @@ namespace ExamAPI.DTOs
 
         /// <summary>Configured head labels (SubjectCredits.HeadType), for the Target multiselect.</summary>
         public List<string> HeadTypes { get; set; } = new List<string>();
+
+        /// <summary>Plain-language label/description/value kind for each entry of Facts.</summary>
+        public List<FactDetailDto> FactDetails { get; set; } = new List<FactDetailDto>();
+
+        /// <summary>Plain-language label/description for each entry of Actions.</summary>
+        public List<ActionDetailDto> ActionDetails { get; set; } = new List<ActionDetailDto>();
+    }
+
+    public class FactDetailDto
+    {
+        public string Name { get; set; } = "";
+        public string Label { get; set; } = "";
+        public string Description { get; set; } = "";
+        /// <summary>count | marks | percent | yesno | number</summary>
+        public string ValueKind { get; set; } = "number";
+    }
+
+    public class ActionDetailDto
+    {
+        public string Name { get; set; } = "";
+        public string Label { get; set; } = "";
+        public string Description { get; set; } = "";
+    }
+
+    // --- "Test on a student" preview (nothing is saved) ---
+    public class OrdinancePreviewRequestDto
+    {
+        public Guid ExamId { get; set; }
+        public string? SeatNo { get; set; }
+    }
+
+    public class OrdinancePreviewDto
+    {
+        public string SeatNo { get; set; } = "";
+        public string StudentName { get; set; } = "";
+        public string ExamName { get; set; } = "";
+        public string RuleSetName { get; set; } = "";
+        public string ResultBefore { get; set; } = "";
+        public string ResultAfter { get; set; } = "";
+        public decimal? SgpiAfter { get; set; }
+        public List<PreviewSubjectDto> Subjects { get; set; } = new();
+        public List<PreviewRuleDto> Rules { get; set; } = new();
+    }
+
+    public class PreviewSubjectDto
+    {
+        public string Code { get; set; } = "";
+        public string Name { get; set; } = "";
+        /// <summary>HeadWise | Combined</summary>
+        public string PassingStrategy { get; set; } = "HeadWise";
+        public bool PassedBefore { get; set; }
+        public bool PassedAfter { get; set; }
+        /// <summary>Subject-level grace of a combined subject, e.g. "2@"; null when none.</summary>
+        public string? GraceSymbol { get; set; }
+        public List<PreviewHeadDto> Heads { get; set; } = new();
+    }
+
+    public class PreviewHeadDto
+    {
+        public string Head { get; set; } = "";
+        public string Label { get; set; } = "";
+        public int OutOf { get; set; }
+        public int Pass { get; set; }
+        public int? MarksBefore { get; set; }
+        public int? MarksAfter { get; set; }
+        public bool Absent { get; set; }
+        /// <summary>Symbol written on the head after the rules, e.g. "2@" (or "^" for resolution); null when none.</summary>
+        public string? Grace { get; set; }
+    }
+
+    public class PreviewRuleDto
+    {
+        public Guid RuleId { get; set; }
+        public string Name { get; set; } = "";
+        public int Priority { get; set; }
+        public string? Symbol { get; set; }
+        public bool Enabled { get; set; }
+        public bool Applied { get; set; }
+        public List<PreviewConditionDto> Conditions { get; set; } = new();
+        public string Effect { get; set; } = "";
+    }
+
+    public class PreviewConditionDto
+    {
+        public string Label { get; set; } = "";
+        public string Operator { get; set; } = "";
+        public string Value { get; set; } = "";
+        public double Actual { get; set; }
+        /// <summary>count | marks | percent | yesno | number, so the page can say "Yes"/"No".</summary>
+        public string ValueKind { get; set; } = "number";
+        public bool Met { get; set; }
     }
 }

@@ -44,6 +44,9 @@ namespace ExamAPI.DTOs
         public DateTime ResultDate { get; set; }
         public List<StudentResultSummaryDto> Students { get; set; } = new();
         public bool ShowCgpi { get; set; }
+
+        /// <summary>Meanings of the marks printed in this gazette ("/: Female", "*: O.5045"), added to the abbreviations line.</summary>
+        public List<string> SymbolLegend { get; set; } = new();
     }
 
     public class MarksheetReportDto

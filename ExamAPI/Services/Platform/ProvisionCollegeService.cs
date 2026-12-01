@@ -429,6 +429,8 @@ namespace ExamAPI.Services.Platform
                             Param2Value = a.Param2Value,
                             MaxLimit = a.MaxLimit,
                             MaxTargetCount = a.MaxTargetCount,
+                            AllOrNothing = a.AllOrNothing,
+                            GraceChart = a.GraceChart,
                             Target = a.Target,
                             Expression = a.Expression,
                             RuleId = newRule.RuleId,
