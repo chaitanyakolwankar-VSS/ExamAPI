@@ -40,6 +40,15 @@ namespace ExamAPI.Models
         [MaxLength(30)]
         public string Semester { get; set; } = "Sem-3";
 
+        [MaxLength(10)]
+        public string? ExamHours { get; set; }
+
+        [MaxLength(20)]
+        public string? MarksTier { get; set; }
+
+        [MaxLength(20)]
+        public string? CreditTier { get; set; }
+
         // 1. Theory Paper Assessment (or Moderation for moderators)
         public int TheoryCount { get; set; } = 0;
 

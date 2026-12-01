@@ -58,6 +58,9 @@ namespace ExamAPI.Controllers
             public decimal OwpRate { get; set; }
             public int TtCount { get; set; }
             public decimal TtRate { get; set; }
+            public string? ExamHours { get; set; }
+            public string? MarksTier { get; set; }
+            public string? CreditTier { get; set; }
             public decimal ItemSubtotal { get; set; }
             public decimal Total { get; set; }
 
@@ -72,6 +75,9 @@ namespace ExamAPI.Controllers
                     CollegeId = collegeId,
                     SubjectName = subj,
                     Semester = sem,
+                    ExamHours = ExamHours,
+                    MarksTier = MarksTier,
+                    CreditTier = CreditTier,
                     TheoryCount = TheoryCount,
                     TheoryRate = TheoryRate,
                     TwCount = TwCount,
